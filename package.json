@@ -1,0 +1,36 @@
+{
+  "name": "pi-reasoning-intervention",
+  "version": "0.1.0",
+  "description": "A privacy-preserving Pi extension for detecting stalled reasoning and applying bounded meta-level interventions.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xiom/pi-reasoning-intervention.git"
+  },
+  "homepage": "https://github.com/xiom/pi-reasoning-intervention#readme",
+  "bugs": {
+    "url": "https://github.com/xiom/pi-reasoning-intervention/issues"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "reasoning",
+    "local-first"
+  ],
+  "type": "module",
+  "files": [
+    "extensions",
+    "config.example.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/reasoning-intervention/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "bun test",
+    "check:privacy": "bun test tests/privacy.test.ts"
+  }
+}

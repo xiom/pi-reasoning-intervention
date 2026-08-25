@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "mode": "observe",
+  "arm": "classified-template",
+  "modelPolicy": {
+    "include": ["*"],
+    "exclude": []
+  },
+  "profiles": [
+    {
+      "name": "short-reasoning-budget",
+      "match": ["*short*", "*compact*"],
+      "exclude": [],
+      "gate": {
+        "minUnits": 10,
+        "tailUnits": 6
+      }
+    }
+  ],
+  "analysis": {
+    "checkEveryChars": 1600,
+    "maxCharacters": 160000,
+    "maxUnits": 192
+  },
+  "intervention": {
+    "maxPerUserPrompt": 1,
+    "injectRuntimeCensored": false,
+    "notify": false
+  },
+  "telemetry": {
+    "sessionEntries": true,
+    "jsonl": false,
+    "logPath": "reasoning-intervention/events.jsonl",
+    "maxBytes": 5000000,
+    "includeModelId": true
+  }
+}
