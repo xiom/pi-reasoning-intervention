@@ -55,7 +55,6 @@ export interface InterventionConfig {
 		maxUnits: number;
 	};
 	intervention: {
-		maxPerUserPrompt: number;
 		injectRuntimeCensored: boolean;
 		notify: boolean;
 	};
@@ -129,7 +128,7 @@ const META_CLASSES: MetaClass[] = [
 export const DEFAULT_CONFIG: InterventionConfig = {
 	schemaVersion: 1,
 	mode: "observe",
-	arm: "classified-template",
+	arm: "generic-template",
 	modelPolicy: {
 		include: ["*"],
 		exclude: [],
@@ -141,7 +140,6 @@ export const DEFAULT_CONFIG: InterventionConfig = {
 		maxUnits: 192,
 	},
 	intervention: {
-		maxPerUserPrompt: 1,
 		injectRuntimeCensored: false,
 		notify: false,
 	},
@@ -177,6 +175,7 @@ export const DEFAULT_CONFIG: InterventionConfig = {
 	runtimeControlMarkers: [
 		"Wait, I'm overthinking this. Let's answer now.",
 		"Wait, I am overthinking this. Let me answer now.",
+		"I am revisiting the same reasoning without progress. I will now take the next concrete action or give the best supported answer.",
 	],
 	classPriority: [
 		"COMPLETION_THRASHING",
@@ -186,19 +185,19 @@ export const DEFAULT_CONFIG: InterventionConfig = {
 		"EVIDENCE_STARVED_DELIBERATION",
 	],
 	templates: {
-		GENERIC: "You are revisiting the same reasoning without progress. Make one information-gaining move before continuing.",
+		GENERIC: " I am revisiting the same reasoning without progress. I will now take the next concrete action or give the best supported answer.",
 		EVIDENCE_STARVED_DELIBERATION:
-			"You are revisiting the same alternatives without a new observation. Stop re-evaluating and obtain one concrete observation before continuing.",
+			"I am revisiting the same alternatives without a new observation. I will obtain one concrete observation now or give the best supported answer.",
 		ACTION_REPROPOSED_NOT_EXECUTED:
-			"You have repeatedly proposed an information-gaining action without executing it. Perform that action now, or state precisely what blocks it.",
+			"I have repeatedly proposed an information-gaining action without executing it. I will perform it now or state precisely what blocks it.",
 		PERSPECTIVE_LOCK:
-			"You are refining the same frame without progress. State the assumption holding it in place, change one framing assumption, and continue once.",
+			"I am refining the same frame without progress. I will change one framing assumption now and proceed.",
 		DECISION_OSCILLATION:
-			"You are alternating between the same alternatives. Identify the one observation that distinguishes them, obtain it, and continue from the result.",
+			"I am alternating between the same alternatives. I will use the best distinguishing observation and proceed now.",
 		COMPLETION_THRASHING:
-			"You are reopening settled points while trying to finish. Give the best supported conclusion now and state only the remaining uncertainty.",
+			"I am reopening settled points while trying to finish. I will give the best supported conclusion and only the remaining uncertainty now.",
 		RUNTIME_CENSORED:
-			"Your reasoning budget ended before resolution. Give the best supported conclusion now and state the remaining uncertainty.",
+			"My reasoning budget is ending. I will give the best supported conclusion and remaining uncertainty now.",
 	},
 };
 
@@ -265,7 +264,6 @@ export function normalizeConfig(raw: unknown): ConfigResult {
 			maxUnits: Math.floor(boundedNumber(analysis.maxUnits, DEFAULT_CONFIG.analysis.maxUnits, 16, 2000, warnings, "analysis.maxUnits")),
 		},
 		intervention: {
-			maxPerUserPrompt: Math.floor(boundedNumber(intervention.maxPerUserPrompt, DEFAULT_CONFIG.intervention.maxPerUserPrompt, 0, 10, warnings, "intervention.maxPerUserPrompt")),
 			injectRuntimeCensored: booleanValue(intervention.injectRuntimeCensored, DEFAULT_CONFIG.intervention.injectRuntimeCensored),
 			notify: booleanValue(intervention.notify, DEFAULT_CONFIG.intervention.notify),
 		},

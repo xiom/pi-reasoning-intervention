@@ -16,6 +16,7 @@ describe("portable semantic gate", () => {
 		const hit = analyzeReasoning(loopText, config, -1, "any-provider/any-model");
 		expect(hit?.primary).toBe("ACTION_REPROPOSED_NOT_EXECUTED");
 		expect(hit?.modifiers).toContain("EVIDENCE_STARVED_DELIBERATION");
+		expect(hit?.intervention.trim().startsWith("I am revisiting the same reasoning without progress.")).toBe(true);
 		expect(modelEnabled("any-provider/any-model", DEFAULT_CONFIG)).toBe(true);
 	});
 

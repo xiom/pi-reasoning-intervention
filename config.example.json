@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "mode": "observe",
-  "arm": "classified-template",
+  "arm": "generic-template",
   "modelPolicy": {
     "include": ["*"],
     "exclude": []
@@ -23,7 +23,6 @@
     "maxUnits": 192
   },
   "intervention": {
-    "maxPerUserPrompt": 1,
     "injectRuntimeCensored": false,
     "notify": false
   },

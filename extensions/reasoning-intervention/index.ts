@@ -1,7 +1,10 @@
 /**
- * A local, provider-neutral Pi extension for bounded reasoning interventions.
+ * A local Pi extension for provider-neutral stall detection and bounded,
+ * in-stream reasoning interventions through llama.cpp's live control API.
  *
- * The extension has no network access and stores no reasoning or workspace text.
+ * The extension stores no reasoning or workspace text. In inject mode it sends
+ * only the active completion ID, model ID, and a reasoning_end action back to
+ * the already-selected local llama.cpp server.
  * It intentionally has no runtime import from a particular Pi package namespace.
  */
 import * as fs from "node:fs";
@@ -24,7 +27,6 @@ export interface PiExtensionApi {
 	on(name: string, handler: (event: any, ctx: any) => unknown): void;
 	registerCommand(name: string, command: { description?: string; handler: (args: string, ctx: any) => Promise<void> | void }): void;
 	appendEntry?(customType: string, data?: unknown): void;
-	sendUserMessage(content: string, options?: { deliverAs?: "steer" | "followUp" }): void;
 }
 
 export interface ConfigLoadResult {
@@ -41,13 +43,20 @@ interface RuntimeDiagnostics {
 	updatesWithAnswer: number;
 	toolResults: number;
 	thinkingFormats: Set<string>;
-	abortAvailable: boolean;
+	controlArmed: boolean;
+	controlAvailable: boolean;
+	lastControlStatus: string;
 	lastModelId: string;
+	lastApi: string;
 	lastDisposition: string;
 	lastClass: string;
 	lastProfile: string;
 	lastError: string;
 	logLimitReached: boolean;
+}
+
+export interface RuntimeDependencies {
+	fetch?: typeof globalThis.fetch;
 }
 
 export function resolveAgentDir(env: Record<string, string | undefined> = process.env, home = os.homedir()): string {
@@ -78,13 +87,17 @@ export function loadConfig(
 	}
 }
 
-export function registerReasoningIntervention(pi: PiExtensionApi, initialConfig?: InterventionConfig): void {
+export function registerReasoningIntervention(
+	pi: PiExtensionApi,
+	initialConfig?: InterventionConfig,
+	dependencies: RuntimeDependencies = {},
+): void {
+	const fetchImpl = dependencies.fetch ?? globalThis.fetch;
 	let loaded = initialConfig
 		? { config: normalizeConfig(initialConfig).config, warnings: [] as string[], path: "in-memory", loaded: true }
 		: loadConfig();
 	let config = loaded.config;
 	let modeOverride: ExtensionMode | null = null;
-	let interventionsSinceUserPrompt = 0;
 	let completedThinking: string[] = [];
 	let currentThinking = "";
 	let checkedAtChars = 0;
@@ -92,6 +105,11 @@ export function registerReasoningIntervention(pi: PiExtensionApi, initialConfig?
 	let handledThisRun = false;
 	let toolCallStarted = false;
 	let answerStarted = false;
+	let controlArmed = false;
+	let controlUrl: string | null = null;
+	let controlModelId = "";
+	let completionId = "";
+	let controlHeaders: Record<string, string> = {};
 	const diagnostics: RuntimeDiagnostics = {
 		assistantUpdates: 0,
 		updatesWithThinking: 0,
@@ -99,8 +117,11 @@ export function registerReasoningIntervention(pi: PiExtensionApi, initialConfig?
 		updatesWithAnswer: 0,
 		toolResults: 0,
 		thinkingFormats: new Set(),
-		abortAvailable: false,
+		controlArmed: false,
+		controlAvailable: false,
+		lastControlStatus: "not armed",
 		lastModelId: "unknown",
+		lastApi: "unknown",
 		lastDisposition: "none",
 		lastClass: "none",
 		lastProfile: "default",
@@ -109,7 +130,7 @@ export function registerReasoningIntervention(pi: PiExtensionApi, initialConfig?
 	};
 
 	const effectiveConfig = (): InterventionConfig => modeOverride ? { ...config, mode: modeOverride } : config;
-	const resetRun = () => {
+	const resetRequest = () => {
 		completedThinking = [];
 		currentThinking = "";
 		checkedAtChars = 0;
@@ -117,7 +138,13 @@ export function registerReasoningIntervention(pi: PiExtensionApi, initialConfig?
 		handledThisRun = false;
 		toolCallStarted = false;
 		answerStarted = false;
+		controlArmed = false;
+		controlUrl = null;
+		controlModelId = "";
+		completionId = "";
+		controlHeaders = {};
 	};
+	const resetRun = resetRequest;
 	const allThinking = () => [...completedThinking, currentThinking].filter(Boolean).join("\n");
 
 	const record = (ctx: any, detection: MetaDetection, disposition: string) => {
@@ -154,11 +181,13 @@ export function registerReasoningIntervention(pi: PiExtensionApi, initialConfig?
 		diagnostics.lastProfile = detection.profile;
 	};
 
-	const consider = (ctx: any, atBoundary = false) => {
+	const consider = async (ctx: any, atBoundary = false) => {
 		const active = effectiveConfig();
 		diagnostics.lastModelId = modelId(ctx?.model);
+		diagnostics.lastApi = String(ctx?.model?.api ?? diagnostics.lastApi);
 		diagnostics.lastProfile = selectProfile(ctx?.model, active).name;
-		diagnostics.abortAvailable ||= typeof ctx?.abort === "function";
+		diagnostics.controlArmed = controlArmed;
+		diagnostics.controlAvailable = controlUrl !== null;
 		if (handledThisRun || !modelEnabled(ctx?.model, active)) return;
 		const text = allThinking();
 		if (!atBoundary && text.length - checkedAtChars < active.analysis.checkEveryChars) return;
@@ -167,30 +196,58 @@ export function registerReasoningIntervention(pi: PiExtensionApi, initialConfig?
 		if (!detection) return;
 
 		const runtimeCensored = detection.primary === "RUNTIME_CENSORED" || detection.modifiers.includes("RUNTIME_CENSORED");
-		const exhausted = interventionsSinceUserPrompt >= active.intervention.maxPerUserPrompt;
-		const unsafeBoundary = toolCallStarted || answerStarted;
-		const cannotInterrupt = !atBoundary && typeof ctx?.abort !== "function";
+		const unsafeBoundary = atBoundary || toolCallStarted || answerStarted;
 		if (active.mode === "observe") {
 			handledThisRun = true;
 			record(ctx, detection, "observed");
 			if (active.intervention.notify) ctx?.ui?.notify?.(`Reasoning stall: ${detection.primary}`, "warning");
 			return;
 		}
-		if (active.mode !== "inject" || exhausted || unsafeBoundary || cannotInterrupt || (runtimeCensored && !active.intervention.injectRuntimeCensored)) {
+		const cannotControl = !controlArmed || !controlUrl || typeof fetchImpl !== "function";
+		if (active.mode !== "inject" || unsafeBoundary || cannotControl || (runtimeCensored && !active.intervention.injectRuntimeCensored)) {
 			handledThisRun = true;
-			const disposition = exhausted ? "suppressed-limit"
-				: unsafeBoundary ? "suppressed-boundary"
-					: cannotInterrupt ? "suppressed-capability" : "suppressed-policy";
+			const disposition = unsafeBoundary ? "suppressed-boundary"
+				: cannotControl ? "suppressed-capability" : "suppressed-policy";
 			record(ctx, detection, disposition);
+			return;
+		}
+		if (!completionId) {
+			// Pi normally exposes the OpenAI completion ID on the first stream
+			// chunk. If a provider delays it, keep the gate eligible for the next
+			// update instead of aborting or fabricating a replacement message.
+			checkedAtChars = Math.max(0, text.length - active.analysis.checkEveryChars);
+			diagnostics.lastControlStatus = "waiting for completion id";
+			if (atBoundary) {
+				handledThisRun = true;
+				record(ctx, detection, "suppressed-capability");
+			}
 			return;
 		}
 
 		handledThisRun = true;
-		interventionsSinceUserPrompt++;
-		record(ctx, detection, "injected");
-		if (active.intervention.notify) ctx?.ui?.notify?.(`Injecting ${detection.primary}`, "warning");
-		if (!atBoundary) ctx.abort();
-		pi.sendUserMessage(detection.intervention, { deliverAs: "followUp" });
+		try {
+			const response = await postReasoningEnd(
+				fetchImpl,
+				controlUrl,
+				completionId,
+				controlModelId,
+				controlHeaders,
+			);
+			if (!response.success) {
+				diagnostics.lastControlStatus = response.message || `rejected (HTTP ${response.status})`;
+				diagnostics.lastError = `reasoning control: ${diagnostics.lastControlStatus}`;
+				record(ctx, detection, "control-rejected");
+				return;
+			}
+			diagnostics.lastControlStatus = "reasoning_end accepted";
+			diagnostics.lastError = "none";
+			record(ctx, detection, "injected");
+			if (active.intervention.notify) ctx?.ui?.notify?.(`Ending stalled reasoning: ${detection.primary}`, "warning");
+		} catch (error) {
+			diagnostics.lastControlStatus = "request failed";
+			diagnostics.lastError = `reasoning control: ${errorMessage(error)}`;
+			record(ctx, detection, "control-failed");
+		}
 	};
 
 	pi.on("session_start", () => {
@@ -199,21 +256,57 @@ export function registerReasoningIntervention(pi: PiExtensionApi, initialConfig?
 			config = loaded.config;
 		}
 		modeOverride = null;
-		interventionsSinceUserPrompt = 0;
 		resetRun();
-	});
-
-	pi.on("input", (event: any) => {
-		if (event?.source !== "extension") interventionsSinceUserPrompt = 0;
 	});
 	pi.on("agent_start", () => resetRun());
 	pi.on("tool_execution_start", () => { toolCallStarted = true; });
 	pi.on("tool_call", () => { toolCallStarted = true; });
 
-	pi.on("message_update", (event: any, ctx: any) => {
+	pi.on("before_provider_request", (event: any, ctx: any) => {
+		resetRequest();
+		const active = effectiveConfig();
+		const payload = objectRecord(event?.payload);
+		diagnostics.lastModelId = modelId(ctx?.model);
+		diagnostics.lastApi = String(ctx?.model?.api ?? "unknown");
+		diagnostics.lastProfile = selectProfile(ctx?.model, active).name;
+		controlUrl = resolveReasoningControlUrl(ctx?.model);
+		diagnostics.controlAvailable = controlUrl !== null;
+		if (
+			active.mode !== "inject"
+			|| !modelEnabled(ctx?.model, active)
+			|| !controlUrl
+			|| !payload
+		) {
+			diagnostics.controlArmed = false;
+			diagnostics.lastControlStatus = controlUrl ? "not armed in current mode" : "unsupported provider route";
+			return;
+		}
+
+		controlArmed = true;
+		controlModelId = typeof payload.model === "string" ? payload.model : modelId(ctx?.model);
+		diagnostics.controlArmed = true;
+		diagnostics.lastControlStatus = "armed";
+		return {
+			...payload,
+			reasoning_control: true,
+			// The server-wide budget has its own fallback message. Keep that
+			// automatic trigger out of reach so this request can only be ended by
+			// the live control action and its request-scoped message below.
+			reasoning_budget_tokens: 2_147_483_647,
+			reasoning_budget_message: active.templates.GENERIC,
+		};
+	});
+
+	pi.on("before_provider_headers", (event: any) => {
+		if (!controlArmed) return;
+		controlHeaders = selectControlHeaders(event?.headers);
+	});
+
+	pi.on("message_update", async (event: any, ctx: any) => {
 		try {
 			if (event?.message?.role !== "assistant") return;
 			diagnostics.assistantUpdates++;
+			diagnostics.lastApi = String(event.message.api ?? ctx?.model?.api ?? diagnostics.lastApi);
 			const kind = String(event?.assistantMessageEvent?.type ?? "").toLowerCase();
 			if (kind.startsWith("toolcall_") || kind.startsWith("tool_call")) toolCallStarted = true;
 			if (kind.startsWith("text_")) answerStarted = true;
@@ -226,20 +319,23 @@ export function registerReasoningIntervention(pi: PiExtensionApi, initialConfig?
 			}
 			if (inspected.answer.trim()) diagnostics.updatesWithAnswer++;
 			currentThinking = inspected.thinking;
-			consider(ctx, false);
+			if (typeof event.message.responseId === "string") completionId = event.message.responseId;
+			await consider(ctx, false);
 		} catch (error) {
 			diagnostics.lastError = `message update: ${errorMessage(error)}`;
 		}
 	});
 
-	pi.on("message_end", (event: any, ctx: any) => {
+	pi.on("message_end", async (event: any, ctx: any) => {
 		try {
 			if (event?.message?.role !== "assistant") return;
+			diagnostics.lastApi = String(event.message.api ?? ctx?.model?.api ?? diagnostics.lastApi);
 			const inspected = inspectAssistantMessage(event.message);
 			currentThinking = inspected.thinking;
+			if (typeof event.message.responseId === "string") completionId = event.message.responseId;
 			if (inspected.answer.trim()) answerStarted = true;
 			if (inspected.hasToolCall) toolCallStarted = true;
-			consider(ctx, true);
+			await consider(ctx, true);
 			if (currentThinking) completedThinking.push(currentThinking);
 			currentThinking = "";
 		} catch (error) {
@@ -247,7 +343,7 @@ export function registerReasoningIntervention(pi: PiExtensionApi, initialConfig?
 		}
 	});
 
-	pi.on("tool_result", () => {
+	pi.on("tool_result", (event: any) => {
 		diagnostics.toolResults++;
 		lastObservationCharacter = allThinking().length;
 		toolCallStarted = false;
@@ -304,6 +400,7 @@ function diagnosticText(config: InterventionConfig, loaded: ConfigLoadResult, st
 		"Reasoning intervention diagnostics",
 		`mode: ${config.mode}`,
 		`model: ${state.lastModelId}`,
+		`api: ${state.lastApi}`,
 		`enabled for model: ${modelEnabled(state.lastModelId, config) ? "yes" : "no"}`,
 		`profile: ${state.lastProfile}`,
 		`thinking updates: ${state.updatesWithThinking}/${state.assistantUpdates}`,
@@ -311,8 +408,10 @@ function diagnosticText(config: InterventionConfig, loaded: ConfigLoadResult, st
 		`thinking characters observed: ${state.thinkingCharacters}`,
 		`answer updates: ${state.updatesWithAnswer}`,
 		`tool results: ${state.toolResults}`,
-		`stream abort available: ${state.abortAvailable ? "yes" : "not observed"}`,
-		`follow-up delivery available: yes`,
+		"intervention behavior: live reasoning_end (same provider request and KV cache)",
+		`llama.cpp control route: ${state.controlAvailable ? "available" : "not observed or unsupported"}`,
+		`current request armed: ${state.controlArmed ? "yes" : "no"}`,
+		`last control status: ${state.lastControlStatus}`,
 		`configuration: ${loaded.loaded ? "file" : "built-in defaults"}`,
 		`configuration warnings: ${loaded.warnings.length ? loaded.warnings.join(" | ") : "none"}`,
 		`disk telemetry: ${config.telemetry.jsonl ? (state.logLimitReached ? "limit reached" : "enabled") : "disabled"}`,
@@ -320,6 +419,77 @@ function diagnosticText(config: InterventionConfig, loaded: ConfigLoadResult, st
 		`last class: ${state.lastClass}`,
 		`last error: ${state.lastError}`,
 	].join("\n");
+}
+
+export function resolveReasoningControlUrl(model: any): string | null {
+	if (model?.api !== "openai-completions" || typeof model?.baseUrl !== "string") return null;
+	const provider = String(model?.provider ?? "").toLowerCase();
+	const llamaSwap = /llama[-_. ]?swap/.test(provider);
+	const directLlama = /llama[-_. ]?(cpp|c\+\+)/.test(provider) || provider === "llamacpp";
+	if (!llamaSwap && !directLlama) return null;
+	try {
+		const url = new URL(model.baseUrl);
+		if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+		let root = url.pathname.replace(/\/+$/, "");
+		if (root.endsWith("/v1")) root = root.slice(0, -3);
+		const endpoint = "/v1/chat/completions/control";
+		url.pathname = llamaSwap
+			? `${root}/upstream/${encodeURIComponent(modelId(model))}${endpoint}`
+			: `${root}${endpoint}`;
+		url.search = "";
+		url.hash = "";
+		return url.toString();
+	} catch {
+		return null;
+	}
+}
+
+async function postReasoningEnd(
+	fetchImpl: typeof globalThis.fetch,
+	url: string,
+	id: string,
+	model: string,
+	authHeaders: Record<string, string>,
+): Promise<{ success: boolean; message: string; status: number }> {
+	const controller = new AbortController();
+	const timeout = setTimeout(() => controller.abort(), 3000);
+	timeout.unref?.();
+	try {
+		const response = await fetchImpl(url, {
+			method: "POST",
+			headers: { ...authHeaders, "content-type": "application/json" },
+			body: JSON.stringify({ id, action: "reasoning_end", model }),
+			signal: controller.signal,
+		});
+		let body: any = null;
+		try { body = await response.json(); }
+		catch { /* A non-JSON rejection is still reported by HTTP status. */ }
+		return {
+			success: response.ok && body?.success === true,
+			message: typeof body?.message === "string" ? body.message : "",
+			status: response.status,
+		};
+	} finally {
+		clearTimeout(timeout);
+	}
+}
+
+function selectControlHeaders(headers: unknown): Record<string, string> {
+	const selected: Record<string, string> = {};
+	if (!headers || typeof headers !== "object") return selected;
+	for (const [name, value] of Object.entries(headers)) {
+		const lower = name.toLowerCase();
+		if ((lower === "authorization" || lower === "x-api-key") && typeof value === "string") {
+			selected[lower] = value;
+		}
+	}
+	return selected;
+}
+
+function objectRecord(value: unknown): Record<string, any> | null {
+	return value !== null && typeof value === "object" && !Array.isArray(value)
+		? value as Record<string, any>
+		: null;
 }
 
 function resolveDataPath(file: string): string {

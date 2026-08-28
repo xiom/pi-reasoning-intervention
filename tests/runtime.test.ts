@@ -1,31 +1,70 @@
 import { describe, expect, test } from "bun:test";
 import { DEFAULT_CONFIG, mergeConfig } from "../extensions/reasoning-intervention/core.ts";
-import { registerReasoningIntervention, resolveAgentDir, resolveConfigPath } from "../extensions/reasoning-intervention/index.ts";
+import {
+	registerReasoningIntervention,
+	resolveAgentDir,
+	resolveConfigPath,
+	resolveReasoningControlUrl,
+} from "../extensions/reasoning-intervention/index.ts";
 import { loopText } from "./fixtures.ts";
 
 function harness() {
 	const handlers = new Map<string, Function[]>();
 	const sent: Array<{ text: string; options: unknown }> = [];
+	const customMessages: Array<{ message: any; options: any }> = [];
 	const entries: Array<{ type: string; data: any }> = [];
 	const commands = new Map<string, any>();
 	const notices: string[] = [];
+	const controlRequests: Array<{ url: string; init: RequestInit; body: any }> = [];
+	let controlReply = { status: 200, body: { success: true } };
+	const fetchControl = async (url: string | URL | Request, init: RequestInit = {}) => {
+		controlRequests.push({
+			url: String(url),
+			init,
+			body: typeof init.body === "string" ? JSON.parse(init.body) : null,
+		});
+		return new Response(JSON.stringify(controlReply.body), {
+			status: controlReply.status,
+			headers: { "content-type": "application/json" },
+		});
+	};
 	const pi: any = {
 		on(name: string, fn: Function) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); },
 		registerCommand(name: string, value: any) { commands.set(name, value); },
 		appendEntry(type: string, data: any) { entries.push({ type, data }); },
+		sendMessage(message: any, options: any) { customMessages.push({ message, options }); },
 		sendUserMessage(text: string, options: unknown) { sent.push({ text, options }); },
 	};
 	const ctx: any = {
 		cwd: "/private/workspace/that-must-not-be-recorded",
-		model: { id: "provider/model-variant" },
+		model: {
+			id: "provider/model-variant",
+			provider: "llamaswap",
+			api: "openai-completions",
+			baseUrl: "http://local-router:9292/v1",
+		},
 		aborts: 0,
 		abort() { this.aborts++; },
 		ui: { notify(message: string) { notices.push(message); } },
 	};
 	const emit = async (name: string, event: any, context = ctx) => {
-		for (const fn of handlers.get(name) ?? []) await fn(event, context);
+		let result: unknown;
+		for (const fn of handlers.get(name) ?? []) result = (await fn(event, context)) ?? result;
+		return result;
 	};
-	return { pi, ctx, emit, sent, entries, commands, notices };
+	return {
+		pi,
+		ctx,
+		emit,
+		sent,
+		customMessages,
+		entries,
+		commands,
+		notices,
+		controlRequests,
+		fetchControl,
+		setControlReply(value: typeof controlReply) { controlReply = value; },
+	};
 }
 
 const injectConfig = mergeConfig({
@@ -50,19 +89,56 @@ const injectConfig = mergeConfig({
 });
 
 const thinkingEvent = {
-	message: { role: "assistant", content: [{ type: "thinking", thinking: loopText }] },
+	message: {
+		role: "assistant",
+		api: "openai-completions",
+		responseId: "chatcmpl-live-1",
+		content: [{ type: "thinking", thinking: loopText, thinkingSignature: "reasoning_content" }],
+	},
 	assistantMessageEvent: { type: "thinking_delta" },
 };
 
+async function armRequest(h: ReturnType<typeof harness>, responseId = "chatcmpl-live-1") {
+	const payload = {
+		model: h.ctx.model.id,
+		messages: [{ role: "user", content: "test" }],
+		stream: true,
+	};
+	const armed = await h.emit("before_provider_request", { payload });
+	await h.emit("before_provider_headers", { headers: { Authorization: "Bearer local-test" } });
+	return {
+		payload: armed ?? payload,
+		event: {
+			...thinkingEvent,
+			message: { ...thinkingEvent.message, responseId },
+		},
+	};
+}
+
 describe("runtime boundary", () => {
-	test("injects only one final template and never records private content", async () => {
+	test("ends reasoning inside the live llama.cpp request and preserves continuation", async () => {
 		const h = harness();
-		registerReasoningIntervention(h.pi, injectConfig);
+		registerReasoningIntervention(h.pi, injectConfig, { fetch: h.fetchControl as typeof fetch });
 		await h.emit("agent_start", {});
-		await h.emit("message_update", thinkingEvent);
-		await h.emit("message_update", thinkingEvent);
-		expect(h.ctx.aborts).toBe(1);
-		expect(h.sent).toEqual([{ text: DEFAULT_CONFIG.templates.ACTION_REPROPOSED_NOT_EXECUTED, options: { deliverAs: "followUp" } }]);
+		const armed = await armRequest(h);
+		expect(armed.payload.reasoning_control).toBe(true);
+		expect(armed.payload.reasoning_budget_tokens).toBe(2_147_483_647);
+		expect(armed.payload.reasoning_budget_message).toBe(DEFAULT_CONFIG.templates.GENERIC);
+		await h.emit("message_update", armed.event);
+		expect(h.ctx.aborts).toBe(0);
+		expect(h.sent).toHaveLength(0);
+		expect(h.customMessages).toHaveLength(0);
+		expect(h.controlRequests).toHaveLength(1);
+		expect(h.controlRequests[0].url).toBe(
+			"http://local-router:9292/upstream/provider%2Fmodel-variant/v1/chat/completions/control",
+		);
+		expect(h.controlRequests[0].body).toEqual({
+			id: "chatcmpl-live-1",
+			action: "reasoning_end",
+			model: "provider/model-variant",
+		});
+		expect((h.controlRequests[0].init.headers as Record<string, string>).authorization).toBe("Bearer local-test");
+		expect(await h.emit("message_end", armed.event)).toBeUndefined();
 		const serialized = JSON.stringify(h.entries);
 		expect(serialized).not.toContain(loopText);
 		expect(serialized).not.toContain(h.ctx.cwd);
@@ -71,38 +147,107 @@ describe("runtime boundary", () => {
 
 	test("tool and answer boundaries suppress injection", async () => {
 		const tool = harness();
-		registerReasoningIntervention(tool.pi, injectConfig);
+		registerReasoningIntervention(tool.pi, injectConfig, { fetch: tool.fetchControl as typeof fetch });
 		await tool.emit("agent_start", {});
+		const toolRequest = await armRequest(tool);
 		await tool.emit("tool_execution_start", {});
-		await tool.emit("message_update", thinkingEvent);
+		await tool.emit("message_update", toolRequest.event);
 		expect(tool.sent).toHaveLength(0);
+		expect(tool.controlRequests).toHaveLength(0);
 		expect(tool.entries[0].data.disposition).toBe("suppressed-boundary");
 
 		const answer = harness();
-		registerReasoningIntervention(answer.pi, injectConfig);
+		registerReasoningIntervention(answer.pi, injectConfig, { fetch: answer.fetchControl as typeof fetch });
 		await answer.emit("agent_start", {});
-		await answer.emit("message_update", { ...thinkingEvent, assistantMessageEvent: { type: "text_start" } });
+		const answerRequest = await armRequest(answer);
+		await answer.emit("message_update", { ...answerRequest.event, assistantMessageEvent: { type: "text_start" } });
 		expect(answer.sent).toHaveLength(0);
+		expect(answer.controlRequests).toHaveLength(0);
 	});
 
-	test("missing abort support suppresses a mid-stream intervention", async () => {
+	test("an unsupported provider route fails closed without aborting", async () => {
 		const h = harness();
-		registerReasoningIntervention(h.pi, injectConfig);
-		const noAbort = { ...h.ctx, abort: undefined };
-		await h.emit("agent_start", {}, noAbort);
-		await h.emit("message_update", thinkingEvent, noAbort);
+		registerReasoningIntervention(h.pi, injectConfig, { fetch: h.fetchControl as typeof fetch });
+		const unsupported = { ...h.ctx, model: { ...h.ctx.model, provider: "other-openai" } };
+		await h.emit("agent_start", {}, unsupported);
+		const unchanged = await h.emit("before_provider_request", { payload: { model: h.ctx.model.id, stream: true } }, unsupported);
+		expect(unchanged).toBeUndefined();
+		await h.emit("message_update", thinkingEvent, unsupported);
 		expect(h.sent).toHaveLength(0);
+		expect(h.ctx.aborts).toBe(0);
+		expect(h.controlRequests).toHaveLength(0);
 		expect(h.entries[0].data.disposition).toBe("suppressed-capability");
+	});
+
+	test("each provider request rearms detection without a per-user-message limit", async () => {
+		const h = harness();
+		const unlimited = mergeConfig({
+			...injectConfig,
+			intervention: { ...injectConfig.intervention, maxPerUserPrompt: 1 },
+		});
+		registerReasoningIntervention(h.pi, unlimited, { fetch: h.fetchControl as typeof fetch });
+		await h.emit("agent_start", {});
+		for (let i = 0; i < 4; i++) {
+			const request = await armRequest(h, `chatcmpl-live-${i}`);
+			await h.emit("message_update", request.event);
+			expect(await h.emit("message_end", request.event)).toBeUndefined();
+		}
+		expect(h.ctx.aborts).toBe(0);
+		expect(h.controlRequests).toHaveLength(4);
+		expect(h.sent).toHaveLength(0);
+		expect(h.entries.map((entry) => entry.data.disposition)).toEqual([
+			"injected",
+			"injected",
+			"injected",
+			"injected",
+		]);
+	});
+
+	test("signed reasoning APIs fail closed instead of losing the synthetic thought", async () => {
+		const h = harness();
+		registerReasoningIntervention(h.pi, injectConfig, { fetch: h.fetchControl as typeof fetch });
+		const signedContext = { ...h.ctx, model: { ...h.ctx.model, api: "openai-responses" } };
+		const signedEvent = {
+			...thinkingEvent,
+			message: {
+				...thinkingEvent.message,
+				api: "openai-responses",
+				content: [{ type: "thinking", thinking: loopText, thinkingSignature: '{"type":"reasoning"}' }],
+			},
+		};
+		await h.emit("agent_start", {}, signedContext);
+		await h.emit("before_provider_request", { payload: { model: h.ctx.model.id, stream: true } }, signedContext);
+		await h.emit("message_update", signedEvent, signedContext);
+		expect(h.ctx.aborts).toBe(0);
+		expect(h.entries[0].data.disposition).toBe("suppressed-capability");
+		expect(await h.emit("message_end", signedEvent, signedContext)).toBeUndefined();
+	});
+
+	test("a rejected control call never aborts or starts a replacement completion", async () => {
+		const h = harness();
+		h.setControlReply({ status: 200, body: { success: false, message: "no active completion for this id" } });
+		registerReasoningIntervention(h.pi, injectConfig, { fetch: h.fetchControl as typeof fetch });
+		await h.emit("agent_start", {});
+		const request = await armRequest(h);
+		await h.emit("message_update", request.event);
+		expect(h.ctx.aborts).toBe(0);
+		expect(h.sent).toHaveLength(0);
+		expect(h.customMessages).toHaveLength(0);
+		expect(h.entries[0].data.disposition).toBe("control-rejected");
 	});
 
 	test("diagnose reports observed compatibility without exposing content", async () => {
 		const h = harness();
-		registerReasoningIntervention(h.pi, injectConfig);
+		registerReasoningIntervention(h.pi, injectConfig, { fetch: h.fetchControl as typeof fetch });
 		await h.emit("agent_start", {});
+		await armRequest(h);
 		await h.emit("message_update", { message: { role: "assistant", content: [{ type: "thinking", thinking: "brief thought" }] }, assistantMessageEvent: { type: "thinking_delta" } });
 		await h.commands.get("reasoning-intervention").handler("diagnose", h.ctx);
 		const report = h.notices.at(-1)!;
 		expect(report).toContain("thinking formats: block.thinking");
+		expect(report).toContain("intervention behavior: live reasoning_end (same provider request and KV cache)");
+		expect(report).toContain("llama.cpp control route: available");
+		expect(report).toContain("current request armed: yes");
 		expect(report).toContain("disk telemetry: disabled");
 		expect(report).not.toContain("brief thought");
 		expect(report).not.toContain(h.ctx.cwd);
@@ -114,5 +259,26 @@ describe("portable paths", () => {
 		expect(resolveAgentDir({ PI_CODING_AGENT_DIR: "/portable/agent" }, "/unused")).toBe("/portable/agent");
 		expect(resolveConfigPath({ PI_CODING_AGENT_DIR: "/portable/agent" }, "/unused")).toBe("/portable/agent/reasoning-intervention/config.json");
 		expect(resolveConfigPath({ PI_REASONING_INTERVENTION_CONFIG: "/explicit/config.json" }, "/unused")).toBe("/explicit/config.json");
+	});
+
+	test("builds direct and llama-swap control routes only for supported providers", () => {
+		expect(resolveReasoningControlUrl({
+			id: "qwen/local",
+			provider: "llamaswap",
+			api: "openai-completions",
+			baseUrl: "http://router:9292/v1",
+		})).toBe("http://router:9292/upstream/qwen%2Flocal/v1/chat/completions/control");
+		expect(resolveReasoningControlUrl({
+			id: "local",
+			provider: "llama.cpp",
+			api: "openai-completions",
+			baseUrl: "http://server:8080/v1",
+		})).toBe("http://server:8080/v1/chat/completions/control");
+		expect(resolveReasoningControlUrl({
+			id: "remote",
+			provider: "openai",
+			api: "openai-completions",
+			baseUrl: "https://api.example/v1",
+		})).toBeNull();
 	});
 });
