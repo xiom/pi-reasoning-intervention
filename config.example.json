@@ -24,8 +24,17 @@
   },
   "intervention": {
     "injectRuntimeCensored": false,
-    "notify": false
+    "notify": false,
+    "earlyStopAnswerChars": 240,
+    "suppressAfterEarlyStops": 3
   },
+  "genericVariants": [
+    "I am repeating the same reasoning. I will continue the task now with the next concrete step.",
+    "I have circled this point long enough. I will act on what I already know and carry the task forward.",
+    "Further deliberation is not adding information. I will take the next concrete step of the task now.",
+    "I am going back over settled ground. I will proceed with the work that remains.",
+    "I have enough to move forward. I will do the next step of the task now."
+  ],
   "telemetry": {
     "sessionEntries": true,
     "jsonl": false,

@@ -57,6 +57,8 @@ export interface InterventionConfig {
 	intervention: {
 		injectRuntimeCensored: boolean;
 		notify: boolean;
+		earlyStopAnswerChars: number;
+		suppressAfterEarlyStops: number;
 	};
 	telemetry: {
 		sessionEntries: boolean;
@@ -70,6 +72,12 @@ export interface InterventionConfig {
 	runtimeControlMarkers: string[];
 	classPriority: MetaClass[];
 	templates: Record<MetaClass | "GENERIC", string>;
+	/**
+	 * Interchangeable phrasings of the generic intervention. One is armed per
+	 * provider request, so a run that stalls repeatedly does not receive the
+	 * identical sentence every time.
+	 */
+	genericVariants: string[];
 }
 
 export interface Unit {
@@ -142,6 +150,8 @@ export const DEFAULT_CONFIG: InterventionConfig = {
 	intervention: {
 		injectRuntimeCensored: false,
 		notify: false,
+		earlyStopAnswerChars: 240,
+		suppressAfterEarlyStops: 3,
 	},
 	telemetry: {
 		sessionEntries: true,
@@ -184,21 +194,31 @@ export const DEFAULT_CONFIG: InterventionConfig = {
 		"PERSPECTIVE_LOCK",
 		"EVIDENCE_STARVED_DELIBERATION",
 	],
+	// Every template ends the deliberation only. Each one names the work that
+	// continues, so the forced thought reads as a transition into the next step
+	// rather than as permission to finish the turn.
 	templates: {
-		GENERIC: " I am revisiting the same reasoning without progress. I will now take the next concrete action or give the best supported answer.",
+		GENERIC: "I am repeating the same reasoning. I will continue the task now with the next concrete step.",
 		EVIDENCE_STARVED_DELIBERATION:
-			"I am revisiting the same alternatives without a new observation. I will obtain one concrete observation now or give the best supported answer.",
+			"I am weighing the same alternatives without a new observation. I will get one concrete observation now and continue from what it shows.",
 		ACTION_REPROPOSED_NOT_EXECUTED:
-			"I have repeatedly proposed an information-gaining action without executing it. I will perform it now or state precisely what blocks it.",
+			"I keep proposing an information-gaining action without carrying it out. I will perform that action now.",
 		PERSPECTIVE_LOCK:
-			"I am refining the same frame without progress. I will change one framing assumption now and proceed.",
+			"I am refining the same frame. I will change one framing assumption and continue the task from there.",
 		DECISION_OSCILLATION:
-			"I am alternating between the same alternatives. I will use the best distinguishing observation and proceed now.",
+			"I am alternating between the same alternatives. I will take the one observation that distinguishes them and continue from its result.",
 		COMPLETION_THRASHING:
-			"I am reopening settled points while trying to finish. I will give the best supported conclusion and only the remaining uncertainty now.",
+			"I am reopening settled points. I will finish the remaining work and state the conclusion together with the uncertainty that is left.",
 		RUNTIME_CENSORED:
-			"My reasoning budget is ending. I will give the best supported conclusion and remaining uncertainty now.",
+			"My reasoning budget is ending. I will continue the task using the best support I already have.",
 	},
+	genericVariants: [
+		"I am repeating the same reasoning. I will continue the task now with the next concrete step.",
+		"I have circled this point long enough. I will act on what I already know and carry the task forward.",
+		"Further deliberation is not adding information. I will take the next concrete step of the task now.",
+		"I am going back over settled ground. I will proceed with the work that remains.",
+		"I have enough to move forward. I will do the next step of the task now.",
+	],
 };
 
 const GATE_RANGES: Record<keyof GateConfig, [number, number]> = {
@@ -266,6 +286,8 @@ export function normalizeConfig(raw: unknown): ConfigResult {
 		intervention: {
 			injectRuntimeCensored: booleanValue(intervention.injectRuntimeCensored, DEFAULT_CONFIG.intervention.injectRuntimeCensored),
 			notify: booleanValue(intervention.notify, DEFAULT_CONFIG.intervention.notify),
+			earlyStopAnswerChars: Math.floor(boundedNumber(intervention.earlyStopAnswerChars, DEFAULT_CONFIG.intervention.earlyStopAnswerChars, 0, 100_000, warnings, "intervention.earlyStopAnswerChars")),
+			suppressAfterEarlyStops: Math.floor(boundedNumber(intervention.suppressAfterEarlyStops, DEFAULT_CONFIG.intervention.suppressAfterEarlyStops, 0, 1000, warnings, "intervention.suppressAfterEarlyStops")),
 		},
 		telemetry: {
 			sessionEntries: booleanValue(telemetry.sessionEntries, DEFAULT_CONFIG.telemetry.sessionEntries),
@@ -293,6 +315,7 @@ export function normalizeConfig(raw: unknown): ConfigResult {
 			COMPLETION_THRASHING: stringValue(templates.COMPLETION_THRASHING, DEFAULT_CONFIG.templates.COMPLETION_THRASHING),
 			RUNTIME_CENSORED: stringValue(templates.RUNTIME_CENSORED, DEFAULT_CONFIG.templates.RUNTIME_CENSORED),
 		},
+		genericVariants: nonEmptyStringArray(value.genericVariants, DEFAULT_CONFIG.genericVariants),
 	};
 
 	if (config.gate.tailUnits >= config.analysis.maxUnits) {
@@ -309,6 +332,41 @@ export function normalizeConfig(raw: unknown): ConfigResult {
 
 export function mergeConfig(raw: unknown): InterventionConfig {
 	return normalizeConfig(raw).config;
+}
+
+/**
+ * llama.cpp forces `message + end tag` into the live sampler, so the text is
+ * concatenated directly onto the reasoning already generated. A single leading
+ * space keeps it a separate word without introducing a stray blank line.
+ */
+export function forcedMessage(text: string): string {
+	return ` ${text.trim()}`;
+}
+
+/**
+ * Picks the generic phrasing armed for one provider request. Rotation is by
+ * request counter rather than random so a session spreads evenly across the
+ * pool and replays stay reproducible.
+ */
+export function selectGenericVariant(config: InterventionConfig, requestIndex: number): string {
+	const pool = config.genericVariants.length ? config.genericVariants : [config.templates.GENERIC];
+	const index = ((Math.floor(requestIndex) % pool.length) + pool.length) % pool.length;
+	return pool[index];
+}
+
+/**
+ * Every phrasing this extension can force, plus any externally configured
+ * runtime markers. These are stripped before recurrence analysis so an
+ * intervention already present in the trace is not measured as fresh
+ * deliberation, and so a second stall is judged on the model's own text.
+ */
+export function interventionMarkers(config: InterventionConfig): string[] {
+	const seen = new Set<string>();
+	for (const value of [...config.runtimeControlMarkers, ...Object.values(config.templates), ...config.genericVariants]) {
+		const trimmed = value.trim();
+		if (trimmed) seen.add(trimmed);
+	}
+	return [...seen];
 }
 
 export function modelEnabled(model: unknown, config: InterventionConfig): boolean {
@@ -443,7 +501,7 @@ export function analyzeReasoning(
 ): MetaDetection | null {
 	const windowStartCharacter = Math.max(0, text.length - config.analysis.maxCharacters);
 	const windowText = text.slice(windowStartCharacter);
-	const markerResult = stripRuntimeMarkers(windowText, config.runtimeControlMarkers);
+	const markerResult = stripRuntimeMarkers(windowText, interventionMarkers(config));
 	const profile = selectProfile(model, config);
 	const g = profile.gate;
 	const segmented = segmentDocument(markerResult.text, g.unitTokens, config.analysis.maxUnits);
@@ -697,6 +755,11 @@ function isMode(value: unknown): value is ExtensionMode {
 
 function stringArray(value: unknown, fallback: string[]): string[] {
 	return Array.isArray(value) && value.every((item) => typeof item === "string") ? [...value] : [...fallback];
+}
+
+function nonEmptyStringArray(value: unknown, fallback: string[]): string[] {
+	const selected = stringArray(value, fallback).filter((item) => item.trim());
+	return selected.length ? selected : [...fallback];
 }
 
 function classArray(value: unknown, fallback: MetaClass[]): MetaClass[] {

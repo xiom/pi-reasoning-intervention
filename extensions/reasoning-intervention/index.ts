@@ -13,10 +13,12 @@ import * as path from "node:path";
 import {
 	DEFAULT_CONFIG,
 	analyzeReasoning,
+	forcedMessage,
 	inspectAssistantMessage,
 	modelEnabled,
 	modelId,
 	normalizeConfig,
+	selectGenericVariant,
 	selectProfile,
 	type ExtensionMode,
 	type InterventionConfig,
@@ -46,6 +48,11 @@ interface RuntimeDiagnostics {
 	controlArmed: boolean;
 	controlAvailable: boolean;
 	lastControlStatus: string;
+	injections: number;
+	earlyStops: number;
+	earlyStopsTotal: number;
+	lastArmedVariant: number;
+	lastMessageSource: string;
 	lastModelId: string;
 	lastApi: string;
 	lastDisposition: string;
@@ -110,6 +117,14 @@ export function registerReasoningIntervention(
 	let controlModelId = "";
 	let completionId = "";
 	let controlHeaders: Record<string, string> = {};
+	let armedMessage = "";
+	let requestIndex = -1;
+	let injectedThisRequest = false;
+	// Consecutive, not cumulative: the pattern this guards against is the
+	// extension repeatedly ending turns, which only becomes visible across
+	// several requests in a row.
+	let earlyStops = 0;
+	let controlMessageSupported = true;
 	const diagnostics: RuntimeDiagnostics = {
 		assistantUpdates: 0,
 		updatesWithThinking: 0,
@@ -120,6 +135,11 @@ export function registerReasoningIntervention(
 		controlArmed: false,
 		controlAvailable: false,
 		lastControlStatus: "not armed",
+		injections: 0,
+		earlyStops: 0,
+		earlyStopsTotal: 0,
+		lastArmedVariant: -1,
+		lastMessageSource: "none",
 		lastModelId: "unknown",
 		lastApi: "unknown",
 		lastDisposition: "none",
@@ -143,11 +163,13 @@ export function registerReasoningIntervention(
 		controlModelId = "";
 		completionId = "";
 		controlHeaders = {};
+		armedMessage = "";
+		injectedThisRequest = false;
 	};
 	const resetRun = resetRequest;
 	const allThinking = () => [...completedThinking, currentThinking].filter(Boolean).join("\n");
 
-	const record = (ctx: any, detection: MetaDetection, disposition: string) => {
+	const emit = (ctx: any, disposition: string, extra: Record<string, unknown>) => {
 		const active = effectiveConfig();
 		const entry: Record<string, unknown> = {
 			schemaVersion: 1,
@@ -155,10 +177,7 @@ export function registerReasoningIntervention(
 			mode: active.mode,
 			arm: active.arm,
 			disposition,
-			profile: detection.profile,
-			primary: detection.primary,
-			modifiers: detection.modifiers,
-			metrics: detection.metrics,
+			...extra,
 		};
 		if (active.telemetry.includeModelId) entry.model = modelId(ctx?.model);
 		if (active.telemetry.sessionEntries) {
@@ -177,8 +196,46 @@ export function registerReasoningIntervention(
 			}
 		}
 		diagnostics.lastDisposition = disposition;
+	};
+
+	const record = (ctx: any, detection: MetaDetection, disposition: string) => {
+		emit(ctx, disposition, {
+			profile: detection.profile,
+			primary: detection.primary,
+			modifiers: detection.modifiers,
+			metrics: detection.metrics,
+		});
 		diagnostics.lastClass = detection.primary;
 		diagnostics.lastProfile = detection.profile;
+	};
+
+	/**
+	 * Records how a turn ended after an intervention. A short answer with no
+	 * tool call is the shape reported when a forced thought reads as permission
+	 * to hand the turn back rather than to continue the task. Only the answer
+	 * length is kept, never the answer.
+	 */
+	const noteTurnShape = (ctx: any, answerCharacters: number, hasToolCall: boolean) => {
+		if (!injectedThisRequest) return;
+		injectedThisRequest = false;
+		const active = effectiveConfig();
+		const early = !hasToolCall && answerCharacters < active.intervention.earlyStopAnswerChars;
+		if (!early) {
+			// One healthy turn clears the streak. The backoff should react to a
+			// sustained pattern, not to the occasional task that genuinely ends
+			// in a short answer.
+			earlyStops = 0;
+			diagnostics.earlyStops = 0;
+			return;
+		}
+		earlyStops++;
+		diagnostics.earlyStops = earlyStops;
+		diagnostics.earlyStopsTotal++;
+		emit(ctx, "post-injection-early-stop", {
+			answerCharacters,
+			consecutiveEarlyStops: earlyStops,
+			injections: diagnostics.injections,
+		});
 	};
 
 	const consider = async (ctx: any, atBoundary = false) => {
@@ -204,10 +261,22 @@ export function registerReasoningIntervention(
 			return;
 		}
 		const cannotControl = !controlArmed || !controlUrl || typeof fetchImpl !== "function";
-		if (active.mode !== "inject" || unsafeBoundary || cannotControl || (runtimeCensored && !active.intervention.injectRuntimeCensored)) {
+		// Once the session has shown that injections are followed by short,
+		// tool-less turns, stop injecting. The extension then cannot be the
+		// cause of any further early handover.
+		const earlyStopLimit = active.intervention.suppressAfterEarlyStops;
+		const earlyStopBackoff = earlyStopLimit > 0 && earlyStops >= earlyStopLimit;
+		if (
+			active.mode !== "inject"
+			|| unsafeBoundary
+			|| cannotControl
+			|| earlyStopBackoff
+			|| (runtimeCensored && !active.intervention.injectRuntimeCensored)
+		) {
 			handledThisRun = true;
 			const disposition = unsafeBoundary ? "suppressed-boundary"
-				: cannotControl ? "suppressed-capability" : "suppressed-policy";
+				: cannotControl ? "suppressed-capability"
+				: earlyStopBackoff ? "suppressed-early-stop" : "suppressed-policy";
 			record(ctx, detection, disposition);
 			return;
 		}
@@ -225,6 +294,12 @@ export function registerReasoningIntervention(
 		}
 
 		handledThisRun = true;
+		// The classified template is only known now, mid-stream, so it can only
+		// reach the server on the control call. Servers that do not read the
+		// field fall back to the phrasing armed with the request, which already
+		// varies per request.
+		const classified = active.arm === "classified-template" ? forcedMessage(detection.intervention) : "";
+		const message = controlMessageSupported ? classified : "";
 		try {
 			const response = await postReasoningEnd(
 				fetchImpl,
@@ -232,13 +307,30 @@ export function registerReasoningIntervention(
 				completionId,
 				controlModelId,
 				controlHeaders,
+				message,
 			);
 			if (!response.success) {
-				diagnostics.lastControlStatus = response.message || `rejected (HTTP ${response.status})`;
-				diagnostics.lastError = `reasoning control: ${diagnostics.lastControlStatus}`;
-				record(ctx, detection, "control-rejected");
-				return;
+				// A server that validates its control body strictly would reject
+				// the extra field. Retry once without it so a classified arm never
+				// costs an intervention that the generic arm would have made.
+				const retry = message && response.status >= 400 && response.status < 500
+					? await postReasoningEnd(fetchImpl, controlUrl, completionId, controlModelId, controlHeaders, "")
+					: response;
+				if (retry !== response) controlMessageSupported = false;
+				if (!retry.success) {
+					diagnostics.lastControlStatus = retry.message || `rejected (HTTP ${retry.status})`;
+					diagnostics.lastError = `reasoning control: ${diagnostics.lastControlStatus}`;
+					record(ctx, detection, "control-rejected");
+					return;
+				}
 			}
+			injectedThisRequest = true;
+			diagnostics.injections++;
+			// Wording is deliberate: the control response does not say which
+			// message the sampler forced, only that the action was accepted.
+			diagnostics.lastMessageSource = message
+				? "classified, sent on the control call"
+				: "variant armed with the request";
 			diagnostics.lastControlStatus = "reasoning_end accepted";
 			diagnostics.lastError = "none";
 			record(ctx, detection, "injected");
@@ -256,6 +348,14 @@ export function registerReasoningIntervention(
 			config = loaded.config;
 		}
 		modeOverride = null;
+		earlyStops = 0;
+		requestIndex = -1;
+		controlMessageSupported = true;
+		diagnostics.injections = 0;
+		diagnostics.earlyStops = 0;
+		diagnostics.earlyStopsTotal = 0;
+		diagnostics.lastArmedVariant = -1;
+		diagnostics.lastMessageSource = "none";
 		resetRun();
 	});
 	pi.on("agent_start", () => resetRun());
@@ -284,7 +384,10 @@ export function registerReasoningIntervention(
 
 		controlArmed = true;
 		controlModelId = typeof payload.model === "string" ? payload.model : modelId(ctx?.model);
+		requestIndex++;
+		armedMessage = forcedMessage(selectGenericVariant(active, requestIndex));
 		diagnostics.controlArmed = true;
+		diagnostics.lastArmedVariant = requestIndex % Math.max(1, active.genericVariants.length);
 		diagnostics.lastControlStatus = "armed";
 		return {
 			...payload,
@@ -293,7 +396,7 @@ export function registerReasoningIntervention(
 			// automatic trigger out of reach so this request can only be ended by
 			// the live control action and its request-scoped message below.
 			reasoning_budget_tokens: 2_147_483_647,
-			reasoning_budget_message: active.templates.GENERIC,
+			reasoning_budget_message: armedMessage,
 		};
 	});
 
@@ -336,6 +439,7 @@ export function registerReasoningIntervention(
 			if (inspected.answer.trim()) answerStarted = true;
 			if (inspected.hasToolCall) toolCallStarted = true;
 			await consider(ctx, true);
+			noteTurnShape(ctx, inspected.answer.trim().length, inspected.hasToolCall);
 			if (currentThinking) completedThinking.push(currentThinking);
 			currentThinking = "";
 		} catch (error) {
@@ -411,7 +515,12 @@ function diagnosticText(config: InterventionConfig, loaded: ConfigLoadResult, st
 		"intervention behavior: live reasoning_end (same provider request and KV cache)",
 		`llama.cpp control route: ${state.controlAvailable ? "available" : "not observed or unsupported"}`,
 		`current request armed: ${state.controlArmed ? "yes" : "no"}`,
+		`armed message pool: ${config.genericVariants.length} variants, arm=${config.arm}`,
+		`armed variant this request: ${state.lastArmedVariant < 0 ? "none" : state.lastArmedVariant}`,
+		`last message source: ${state.lastMessageSource}`,
 		`last control status: ${state.lastControlStatus}`,
+		`injections this session: ${state.injections}`,
+		`post-injection early stops: ${state.earlyStopsTotal} total, ${state.earlyStops} consecutive${earlyStopNote(config, state)}`,
 		`configuration: ${loaded.loaded ? "file" : "built-in defaults"}`,
 		`configuration warnings: ${loaded.warnings.length ? loaded.warnings.join(" | ") : "none"}`,
 		`disk telemetry: ${config.telemetry.jsonl ? (state.logLimitReached ? "limit reached" : "enabled") : "disabled"}`,
@@ -419,6 +528,13 @@ function diagnosticText(config: InterventionConfig, loaded: ConfigLoadResult, st
 		`last class: ${state.lastClass}`,
 		`last error: ${state.lastError}`,
 	].join("\n");
+}
+
+function earlyStopNote(config: InterventionConfig, state: RuntimeDiagnostics): string {
+	const limit = config.intervention.suppressAfterEarlyStops;
+	if (limit <= 0) return " (backoff disabled)";
+	if (state.earlyStops >= limit) return ` (limit ${limit} reached; injection suppressed)`;
+	return ` of ${limit} before injection is suppressed`;
 }
 
 export function resolveReasoningControlUrl(model: any): string | null {
@@ -450,6 +566,7 @@ async function postReasoningEnd(
 	id: string,
 	model: string,
 	authHeaders: Record<string, string>,
+	message = "",
 ): Promise<{ success: boolean; message: string; status: number }> {
 	const controller = new AbortController();
 	const timeout = setTimeout(() => controller.abort(), 3000);
@@ -458,7 +575,9 @@ async function postReasoningEnd(
 		const response = await fetchImpl(url, {
 			method: "POST",
 			headers: { ...authHeaders, "content-type": "application/json" },
-			body: JSON.stringify({ id, action: "reasoning_end", model }),
+			body: JSON.stringify(message
+				? { id, action: "reasoning_end", model, message }
+				: { id, action: "reasoning_end", model }),
 			signal: controller.signal,
 		});
 		let body: any = null;

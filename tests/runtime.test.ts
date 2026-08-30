@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { DEFAULT_CONFIG, mergeConfig } from "../extensions/reasoning-intervention/core.ts";
+import { DEFAULT_CONFIG, forcedMessage, mergeConfig } from "../extensions/reasoning-intervention/core.ts";
 import {
 	registerReasoningIntervention,
 	resolveAgentDir,
@@ -123,7 +123,7 @@ describe("runtime boundary", () => {
 		const armed = await armRequest(h);
 		expect(armed.payload.reasoning_control).toBe(true);
 		expect(armed.payload.reasoning_budget_tokens).toBe(2_147_483_647);
-		expect(armed.payload.reasoning_budget_message).toBe(DEFAULT_CONFIG.templates.GENERIC);
+		expect(armed.payload.reasoning_budget_message).toBe(forcedMessage(DEFAULT_CONFIG.genericVariants[0]));
 		await h.emit("message_update", armed.event);
 		expect(h.ctx.aborts).toBe(0);
 		expect(h.sent).toHaveLength(0);
@@ -181,9 +181,10 @@ describe("runtime boundary", () => {
 
 	test("each provider request rearms detection without a per-user-message limit", async () => {
 		const h = harness();
+		// The early-stop backoff has its own test; this one is about rearming.
 		const unlimited = mergeConfig({
 			...injectConfig,
-			intervention: { ...injectConfig.intervention, maxPerUserPrompt: 1 },
+			intervention: { ...injectConfig.intervention, suppressAfterEarlyStops: 0 },
 		});
 		registerReasoningIntervention(h.pi, unlimited, { fetch: h.fetchControl as typeof fetch });
 		await h.emit("agent_start", {});
@@ -195,7 +196,7 @@ describe("runtime boundary", () => {
 		expect(h.ctx.aborts).toBe(0);
 		expect(h.controlRequests).toHaveLength(4);
 		expect(h.sent).toHaveLength(0);
-		expect(h.entries.map((entry) => entry.data.disposition)).toEqual([
+		expect(h.entries.map((entry) => entry.data.disposition).filter((value) => value === "injected")).toEqual([
 			"injected",
 			"injected",
 			"injected",
@@ -234,6 +235,99 @@ describe("runtime boundary", () => {
 		expect(h.sent).toHaveLength(0);
 		expect(h.customMessages).toHaveLength(0);
 		expect(h.entries[0].data.disposition).toBe("control-rejected");
+	});
+
+	test("each request arms a different phrasing and the control call carries the classified one", async () => {
+		const h = harness();
+		const classified = mergeConfig({ ...injectConfig, arm: "classified-template" });
+		registerReasoningIntervention(h.pi, classified, { fetch: h.fetchControl as typeof fetch });
+		await h.emit("session_start", {});
+		const armedMessages: string[] = [];
+		for (let i = 0; i < 3; i++) {
+			const request = await armRequest(h, `chatcmpl-live-${i}`);
+			armedMessages.push(request.payload.reasoning_budget_message);
+			await h.emit("message_update", request.event);
+			await h.emit("message_end", request.event);
+		}
+		// Rotation walks the pool rather than repeating one sentence.
+		expect(new Set(armedMessages).size).toBe(3);
+		for (const [index, message] of armedMessages.entries()) {
+			expect(message).toBe(forcedMessage(DEFAULT_CONFIG.genericVariants[index]));
+		}
+		// The class is only known mid-stream, so it travels on the control call.
+		expect(h.controlRequests[0].body.message).toBe(
+			forcedMessage(DEFAULT_CONFIG.templates.ACTION_REPROPOSED_NOT_EXECUTED),
+		);
+	});
+
+	test("a server that rejects the control message field still gets the intervention", async () => {
+		const h = harness();
+		const classified = mergeConfig({ ...injectConfig, arm: "classified-template" });
+		let firstCall = true;
+		const pickyFetch = async (url: string | URL | Request, init: RequestInit = {}) => {
+			const body = typeof init.body === "string" ? JSON.parse(init.body) : null;
+			h.controlRequests.push({ url: String(url), init, body });
+			if (firstCall && body?.message) {
+				firstCall = false;
+				return new Response(JSON.stringify({ error: "unexpected field" }), { status: 400 });
+			}
+			return new Response(JSON.stringify({ success: true }), { status: 200 });
+		};
+		registerReasoningIntervention(h.pi, classified, { fetch: pickyFetch as typeof fetch });
+		await h.emit("session_start", {});
+		const request = await armRequest(h);
+		await h.emit("message_update", request.event);
+		expect(h.controlRequests).toHaveLength(2);
+		expect(h.controlRequests[0].body.message).toBeDefined();
+		expect(h.controlRequests[1].body.message).toBeUndefined();
+		expect(h.entries[0].data.disposition).toBe("injected");
+	});
+
+	test("repeated empty turns after an injection suppress further injection", async () => {
+		const h = harness();
+		const backoff = mergeConfig({
+			...injectConfig,
+			intervention: { ...injectConfig.intervention, suppressAfterEarlyStops: 2 },
+		});
+		registerReasoningIntervention(h.pi, backoff, { fetch: h.fetchControl as typeof fetch });
+		await h.emit("session_start", {});
+		for (let i = 0; i < 4; i++) {
+			const request = await armRequest(h, `chatcmpl-live-${i}`);
+			await h.emit("message_update", request.event);
+			await h.emit("message_end", request.event);
+		}
+		// Two injections produced empty, tool-less turns; the rest back off.
+		expect(h.controlRequests).toHaveLength(2);
+		const dispositions = h.entries.map((entry) => entry.data.disposition);
+		expect(dispositions.filter((value) => value === "post-injection-early-stop")).toHaveLength(2);
+		expect(dispositions.filter((value) => value === "suppressed-early-stop")).toHaveLength(2);
+		const earlyStop = h.entries.find((entry) => entry.data.disposition === "post-injection-early-stop")!;
+		expect(earlyStop.data.answerCharacters).toBe(0);
+		expect(JSON.stringify(h.entries)).not.toContain(loopText);
+	});
+
+	test("a healthy turn after an injection clears the early-stop streak", async () => {
+		const h = harness();
+		const backoff = mergeConfig({
+			...injectConfig,
+			intervention: { ...injectConfig.intervention, suppressAfterEarlyStops: 2 },
+		});
+		registerReasoningIntervention(h.pi, backoff, { fetch: h.fetchControl as typeof fetch });
+		await h.emit("session_start", {});
+		for (let i = 0; i < 4; i++) {
+			const request = await armRequest(h, `chatcmpl-live-${i}`);
+			await h.emit("message_update", request.event);
+			// Every turn ends in a real tool call, so none is an early stop.
+			await h.emit("message_end", {
+				...request.event,
+				message: {
+					...request.event.message,
+					content: [...request.event.message.content, { type: "tool_use", id: "call-1" }],
+				},
+			});
+		}
+		expect(h.controlRequests).toHaveLength(4);
+		expect(h.entries.map((entry) => entry.data.disposition)).not.toContain("suppressed-early-stop");
 	});
 
 	test("diagnose reports observed compatibility without exposing content", async () => {

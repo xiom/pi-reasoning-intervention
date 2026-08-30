@@ -21,6 +21,8 @@ port.
 - A new tool result closes the gate until another complete recurrent tail forms.
 - Injection is suppressed after a tool call or answer has begun.
 - Runtime-imposed reasoning termination is not injected into by default.
+- Every intervention ends the deliberation only, and names the work that
+  continues. Injection backs off on its own if turns keep ending early.
 - The intervention is sampled into the active assistant reasoning stream by
   llama.cpp, never appended by Pi and never sent as a user message.
 - Pi does not abort the completion. The answer or tool call continues on the
@@ -102,7 +104,7 @@ The llama.cpp completion request must support these fields:
 {
   "reasoning_control": true,
   "reasoning_budget_tokens": 2147483647,
-  "reasoning_budget_message": " I am revisiting the same reasoning without progress. I will now take the next concrete action or give the best supported answer."
+  "reasoning_budget_message": " I am repeating the same reasoning. I will continue the task now with the next concrete step."
 }
 ```
 
@@ -112,6 +114,31 @@ to the control route. A successful action forces the configured message and the
 chat template's actual reasoning-end tag through the active sampler. The large
 request-scoped token budget prevents a separate server-wide budget message from
 winning the race; Pi's semantic gate remains the only intervention trigger.
+
+A server must read `reasoning_budget_message` from the request body for the
+message to vary at all. Some llama.cpp forks overwrite it with the server-wide
+`--reasoning-budget-message` value instead, and on those every intervention
+carries the same sentence no matter what this extension sends. `diagnose`
+reports what was armed, not what the sampler forced, so confirm this against
+your server if the wording never changes.
+
+## Varying the intervention message
+
+Two mechanisms supply the text, because the stall class is not known until the
+reasoning is already streaming:
+
+- **Per request, before generation.** Each provider request is armed with the
+  next phrasing from `genericVariants`, rotating by request index. This needs no
+  server support beyond reading `reasoning_budget_message`, and it is what stops
+  a stalling run from receiving one identical sentence over and over.
+- **Per intervention, mid-stream.** When `arm` is `classified-template`, the
+  control call also carries `"message": "<classified template>"`. The stall class
+  is only known at that point, so this is the only route by which a
+  class-specific message can reach the sampler. A server that ignores the field
+  falls back to the phrasing armed with the request; a server that rejects the
+  body outright is retried once without the field, so enabling the classified arm
+  never costs an intervention. Upstream llama.cpp reads only `id` and `action` on
+  the control route, so this half is inert until a server chooses to honor it.
 
 ## Configuration
 
@@ -166,8 +193,33 @@ another language or reasoning style:
 }
 ```
 
-Configured `runtimeControlMarkers` are removed before semantic comparison and
-reported only as a control-boundary count.
+Every phrasing the extension can force — `templates`, `genericVariants`, and any
+configured `runtimeControlMarkers` — is removed before semantic comparison and
+reported only as a control-boundary count. A second stall is therefore judged on
+the model's own text rather than on an intervention already in the trace.
+
+## Keeping the intervention from ending the turn
+
+A forced thought that reads as a conclusion invites the model to write a short
+answer and hand the turn back, even when the task is unfinished. Two things
+guard against that, because wording alone is not evidence:
+
+- Every template names the work that continues rather than offering a choice
+  between acting and answering. The earlier defaults ended with "or give the best
+  supported answer", which is exactly the escape a stalled model will take.
+- After each intervention the extension records how the turn ended: a turn with
+  no tool call and fewer than `intervention.earlyStopAnswerChars` characters of
+  answer is recorded as `post-injection-early-stop`. Only the answer length is
+  stored. Once `intervention.suppressAfterEarlyStops` such turns occur in a row,
+  injection stops for the rest of the session with disposition
+  `suppressed-early-stop`, so the extension cannot be the cause of any further
+  early handover. A single healthy turn clears the streak. Set
+  `suppressAfterEarlyStops` to `0` to disable the backoff and keep only the
+  measurement.
+
+`diagnose` reports the injection count, the early-stop count, and how close the
+session is to the backoff limit. Running in `observe` mode records nothing about
+turn shape, since nothing was injected to attribute it to.
 
 ## Privacy
 
@@ -185,6 +237,7 @@ stores:
 
 Observe-mode session entries contain only the selected meta class, numeric gate
 metrics, model profile, disposition, timestamp, and optionally the model ID.
+Early-stop entries add the answer length as a number and the running counts.
 These entries do not enter model context.
 
 JSONL telemetry is disabled by default. If enabled, it contains the same bounded
