@@ -392,10 +392,14 @@ export function registerReasoningIntervention(
 		return {
 			...payload,
 			reasoning_control: true,
-			// The server-wide budget has its own fallback message. Keep that
-			// automatic trigger out of reach so this request can only be ended by
-			// the live control action and its request-scoped message below.
-			reasoning_budget_tokens: 2_147_483_647,
+			// A finite ceiling, well above where the gate normally decides, so a
+			// reasoning block still ends on its own if the gate never fires. The
+			// gate has never taken more than about 3,400 tokens to decide, so this
+			// leaves it in charge in every case in the record while still stopping
+			// a runaway block at roughly 33,000 characters. Sent explicitly rather
+			// than omitted, so the behaviour does not depend on a server launch
+			// line the extension cannot see.
+			reasoning_budget_tokens: 8192,
 			reasoning_budget_message: armedMessage,
 		};
 	});

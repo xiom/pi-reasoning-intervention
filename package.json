@@ -1,6 +1,6 @@
 {
   "name": "pi-reasoning-intervention",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "description": "A privacy-preserving Pi extension for detecting stalled reasoning and applying bounded meta-level interventions.",
   "license": "MIT",
   "repository": {

@@ -965,3 +965,97 @@ for a week before it is allowed to interrupt anything.
 **And one thing I would not do:** treat the finite number as the answer to Joscha's
 complaint. It is not. It closes a hole the extension opened. The complaint needs
 the per-turn limit, and the per-turn limit still rests on two examples.
+
+## The exact change to restore the cap
+
+### 1. The edit
+
+File: `extensions/reasoning-intervention/index.ts`, lines 395–398.
+
+Before:
+
+```ts
+			// The server-wide budget has its own fallback message. Keep that
+			// automatic trigger out of reach so this request can only be ended by
+			// the live control action and its request-scoped message below.
+			reasoning_budget_tokens: 2_147_483_647,
+```
+
+After:
+
+```ts
+			// A finite ceiling, well above where the gate normally decides, so a
+			// reasoning block still ends on its own if the gate never fires.
+			reasoning_budget_tokens: 8192,
+```
+
+Send a number rather than dropping the field. If the field is removed the server
+falls back to whatever its launch line says, which here is 4,096 — a value the
+extension cannot see, cannot rely on, and which is too close to where the gate
+sometimes decides. Sending the number explicitly means the behaviour is the same
+on any server and is visible in the code. Making it a configuration setting with
+8,192 as the default would be better still, but the one-line change is enough and
+is what I would apply first.
+
+### 2. The message
+
+The two cases cannot be given different wordings on this server build. There is
+one message per request. It is turned into tokens once, when the request starts,
+and the same tokens are emitted whether the server ends the block because it ran
+out of length or because the extension asked it to. The control endpoint reads
+only the completion id and the action; it has no way to supply a different
+sentence.
+
+So restoring the cap makes the current wording sometimes false. "I am repeating
+the same reasoning" would be emitted after a block that simply got long.
+
+What to do, cheapest first:
+
+- **Change the wording to something true in both cases.** This is a configuration
+  edit, no code. Replace the phrasings the extension arms with ones that claim
+  only that thinking is over, not why — for example "I have thought about this
+  enough. I will continue the task now with the next concrete step." That is
+  accurate whether the extension decided or the length ran out.
+- If the class-specific wording matters more than the accuracy, the alternative is
+  a server change: have the control endpoint accept a message and re-tokenise it
+  before forcing. That work is already half-described in the README and has not
+  been done.
+
+I would take the first. The wording is a config file; the distinction is not worth
+a server rebuild.
+
+### 3. The value
+
+8,192 tokens, not the launch line's 4,096.
+
+The extension has never taken longer than about 3,400 tokens of reasoning to
+decide; 4,096 leaves only a fifth of that as headroom, so a slightly slower stall
+would have the server cut in and take the decision away, while 8,192 leaves the
+extension in charge in every case in the record and still stops a runaway block at
+roughly 33,000 characters.
+
+### 4. What breaks
+
+Two things, one harmless and one worth knowing.
+
+**The extension reads a server cutoff correctly.** Its default list of phrases to
+ignore already contains the server's own cutoff sentence. When it sees one it
+removes that text before judging whether the model is circling, marks the block as
+having been ended by the runtime, and — because the relevant setting is off by
+default — does not then intervene on top of it. So it does not mistake the
+server's sentence for the model's own thinking, and it does not double up.
+
+**But it can report an intervention that never happened.** The sampler refuses to
+be forced unless the reasoning block is still running; if the block has already
+ended it does nothing and says so. The server ignores that answer and replies
+"success" regardless. So if the length cutoff lands first and the extension's
+request arrives a moment later, the extension is told it worked and writes an
+"injected" record. Nothing goes wrong in the conversation — no text is inserted,
+the turn continues normally — but the log gains an entry for an intervention that
+did not occur.
+
+That is rare today and stays rare at 8,192, because the gate almost always decides
+long before the ceiling. It is worth writing down because it is the one way the
+two mechanisms can now disagree, and because the log is the only instrument there
+is. If it ever needs fixing, the fix is on the server: return the sampler's answer
+instead of a fixed success.
