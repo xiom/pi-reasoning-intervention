@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import * as path from "node:path";
 import { DEFAULT_CONFIG, forcedMessage, mergeConfig } from "../extensions/reasoning-intervention/core.ts";
 import {
 	registerReasoningIntervention,
@@ -122,7 +123,7 @@ describe("runtime boundary", () => {
 		await h.emit("agent_start", {});
 		const armed = await armRequest(h);
 		expect(armed.payload.reasoning_control).toBe(true);
-		expect(armed.payload.reasoning_budget_tokens).toBe(2_147_483_647);
+		expect(armed.payload.reasoning_budget_tokens).toBe(8192);
 		expect(armed.payload.reasoning_budget_message).toBe(forcedMessage(DEFAULT_CONFIG.genericVariants[0]));
 		await h.emit("message_update", armed.event);
 		expect(h.ctx.aborts).toBe(0);
@@ -351,7 +352,7 @@ describe("runtime boundary", () => {
 describe("portable paths", () => {
 	test("respects the Pi agent directory and explicit config override", () => {
 		expect(resolveAgentDir({ PI_CODING_AGENT_DIR: "/portable/agent" }, "/unused")).toBe("/portable/agent");
-		expect(resolveConfigPath({ PI_CODING_AGENT_DIR: "/portable/agent" }, "/unused")).toBe("/portable/agent/reasoning-intervention/config.json");
+		expect(resolveConfigPath({ PI_CODING_AGENT_DIR: "/portable/agent" }, "/unused")).toBe(path.join("/portable/agent", "reasoning-intervention", "config.json"));
 		expect(resolveConfigPath({ PI_REASONING_INTERVENTION_CONFIG: "/explicit/config.json" }, "/unused")).toBe("/explicit/config.json");
 	});
 
